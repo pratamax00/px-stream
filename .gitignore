@@ -1,0 +1,10 @@
+/target
+/data
+/bin
+px-stream.toml
+.env
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.bak-*

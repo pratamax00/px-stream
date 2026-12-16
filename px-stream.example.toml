@@ -1,0 +1,30 @@
+# Konfigurasi PX-Stream
+# Salin berkas ini menjadi `px-stream.toml` lalu sesuaikan path pustaka media.
+
+server_name = "PX-Stream"
+bind_addr = "0.0.0.0:7805"
+data_dir = "./data"
+
+# Aktifkan UDP port 7359 agar PX-Player otomatis menemukan server di LAN
+lan_discovery = true
+# Alamat yang diiklankan di LAN discovery (kosongkan untuk otomatis pakai IP lokal)
+advertise_url = ""
+
+# Sumber metadata opsional (hasilnya dicache lokal di data_dir/cache)
+[metadata]
+anilist_enabled = true
+tmdb_api_key = ""          # Opsional: isi TMDB API Key (v3) untuk Film/Serial
+tmdb_language = "id-ID"    # Fallback otomatis ke en-US jika sinopsis kosong
+use_ffprobe = true         # Ekstrak durasi, codec, subtitle, & chapter MKV (OP/ED)
+
+# Daftar pustaka media
+# collection_type: "anime" | "tvshows" | "movies" | "homevideos"
+[[libraries]]
+name = "Anime"
+collection_type = "anime"
+path = "D:/Media/Anime"
+
+[[libraries]]
+name = "Film"
+collection_type = "movies"
+path = "D:/Media/Movies"
