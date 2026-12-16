@@ -13,6 +13,10 @@
 - [x] Dashboard tunggal (`/`, `/px/admin` redirect ke `/`) dengan telemetry RAM/uptime, polling scan live, refresh metadata kosong, dan tambah user.
 - [x] Deploy ke `pratamax-homeserver` sebagai `systemd --user` service + catat port `7805` di `~/notes/infra-ports.md`.
 
-## Fase 3 — Rencana Berikutnya
-- [ ] Resize gambar poster on-the-fly (`?maxWidth=`) dengan cache disk.
-- [ ] Dukungan baca file `.nfo` lokal (format Kodi/Jellyfin).
+## Fase 3 — v0.3.0 (Selesai)
+- [x] Subtitle eksternal (`.srt`/`.ass`/`.ssa`/`.vtt`) + endpoint `/Videos/{id}/{sourceId}/Subtitles/{index}/Stream.{ext}`.
+- [x] Next Up (`/Shows/NextUp`), Mark Played/Unplayed, dan Favorit per user.
+- [x] Thumbnail episode on-demand (`ffmpeg`, cached di disk) & resize poster otomatis (`?maxWidth=`) dengan cache disk.
+- [x] Quick Connect (kode 6 digit) + monitor Sesi Aktif live di `/`.
+- [x] Reader `.nfo` lokal + ekstraksi Genre & Studio dari AniList.
+- [x] Mini Web Catalog & Direct Stream Player di tab **Katalog & Putar** (`/`).

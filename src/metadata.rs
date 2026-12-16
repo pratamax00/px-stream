@@ -13,6 +13,8 @@ pub struct FetchedMetadata {
     pub rating: Option<f64>,
     pub primary_image_path: Option<String>,
     pub backdrop_image_path: Option<String>,
+    pub genres: Vec<String>,
+    pub studios: Vec<String>,
 }
 
 pub struct MetadataFetcher {
@@ -70,6 +72,8 @@ impl MetadataFetcher {
                     description(asHtml: false)
                     seasonYear
                     averageScore
+                    genres
+                    studios(isMain: true) { nodes { name } }
                     coverImage { extraLarge large }
                     bannerImage
                 }
@@ -126,6 +130,21 @@ impl MetadataFetcher {
             None => None,
         };
 
+        let genres: Vec<String> = media
+            .get("genres")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let studios: Vec<String> = media
+            .pointer("/studios/nodes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         // Sopan terhadap rate-limit AniList
         tokio::time::sleep(Duration::from_millis(350)).await;
 
@@ -135,6 +154,8 @@ impl MetadataFetcher {
             rating,
             primary_image_path,
             backdrop_image_path,
+            genres,
+            studios,
         }))
     }
 
@@ -235,6 +256,8 @@ impl MetadataFetcher {
             rating,
             primary_image_path,
             backdrop_image_path,
+            genres: Vec::new(),
+            studios: Vec::new(),
         }))
     }
 
@@ -286,6 +309,70 @@ pub fn find_local_images(dir: &Path) -> (String, String) {
         .unwrap_or_default();
 
     (primary, backdrop)
+}
+
+/// Membaca metadata lokal dari berkas `.nfo` (format Kodi/Jellyfin: tvshow.nfo / movie.nfo / <stem>.nfo).
+pub fn parse_local_nfo(dir: &Path, stem_opt: Option<&str>) -> Option<FetchedMetadata> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(stem) = stem_opt {
+        candidates.push(dir.join(format!("{stem}.nfo")));
+    }
+    candidates.push(dir.join("tvshow.nfo"));
+    candidates.push(dir.join("movie.nfo"));
+
+    let path = candidates.into_iter().find(|p| p.is_file())?;
+    let raw = std::fs::read_to_string(path).ok()?;
+
+    let overview = extract_xml_tag(&raw, "plot")
+        .or_else(|| extract_xml_tag(&raw, "outline"))
+        .map(|s| strip_html_tags(&s))
+        .filter(|s| !s.is_empty());
+    let year = extract_xml_tag(&raw, "year").and_then(|y| y.trim().parse::<i32>().ok());
+    let rating = extract_xml_tag(&raw, "rating").and_then(|r| r.trim().parse::<f64>().ok());
+    let genres = extract_all_xml_tags(&raw, "genre");
+    let studios = extract_all_xml_tags(&raw, "studio");
+
+    if overview.is_none() && year.is_none() && genres.is_empty() && studios.is_empty() {
+        return None;
+    }
+
+    Some(FetchedMetadata {
+        overview,
+        year,
+        rating,
+        primary_image_path: None,
+        backdrop_image_path: None,
+        genres,
+        studios,
+    })
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+fn extract_all_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(s) = rest.find(&open) {
+        let after_open = &rest[s + open.len()..];
+        if let Some(e) = after_open.find(&close) {
+            let val = after_open[..e].trim();
+            if !val.is_empty() {
+                out.push(val.to_string());
+            }
+            rest = &after_open[e + close.len()..];
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn strip_html_tags(input: &str) -> String {

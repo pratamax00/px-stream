@@ -10,9 +10,10 @@ use walkdir::WalkDir;
 
 use crate::config::AppConfig;
 use crate::db::{Database, MediaSegmentRow, MediaStreamInfo};
-use crate::metadata::{find_local_images, MetadataFetcher};
+use crate::metadata::{find_local_images, parse_local_nfo, MetadataFetcher};
 
 const VIDEO_EXTENSIONS: &[&str] = &["mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts", "flv"];
+const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt"];
 
 #[derive(Debug, Default)]
 pub struct ProbeResult {
@@ -108,7 +109,7 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
                 continue;
             }
 
-            let probe = if ffprobe_available {
+            let mut probe = if ffprobe_available {
                 match probe_file(path) {
                     Ok(p) => p,
                     Err(ProbeError::NotFound) => {
@@ -121,6 +122,17 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
             } else {
                 ProbeResult::default()
             };
+
+            // Deteksi subtitle eksternal (.srt/.ass/.ssa/.vtt) di folder yang sama
+            let next_idx = probe
+                .streams
+                .iter()
+                .map(|s| s.index)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            let ext_subs = find_external_subtitles(path, next_idx);
+            probe.streams.extend(ext_subs);
 
             let streams_json = serde_json::to_string(&probe.streams).unwrap_or_else(|_| "[]".to_string());
             let parent_dir = path.parent().unwrap_or(root);
@@ -164,13 +176,28 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
                     &series_backdrop,
                 )?;
                 if !already_fetched {
-                    pending_metadata.push((
-                        series_id.clone(),
-                        series_name.clone(),
-                        series_year,
-                        col_type.clone(),
-                        "Series".to_string(),
-                    ));
+                    if let Some(nfo) = parse_local_nfo(&series_dir, None) {
+                        let g_json = serde_json::to_string(&nfo.genres).unwrap_or_else(|_| "[]".to_string());
+                        let s_json = serde_json::to_string(&nfo.studios).unwrap_or_else(|_| "[]".to_string());
+                        let _ = db.update_item_metadata(
+                            &series_id,
+                            nfo.overview.as_deref(),
+                            nfo.year,
+                            nfo.rating,
+                            None,
+                            None,
+                            Some(&g_json),
+                            Some(&s_json),
+                        );
+                    } else {
+                        pending_metadata.push((
+                            series_id.clone(),
+                            series_name.clone(),
+                            series_year,
+                            col_type.clone(),
+                            "Series".to_string(),
+                        ));
+                    }
                 }
 
                 let (parsed_season, parsed_ep, ep_title) = parse_episode_info(stem);
@@ -241,13 +268,28 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
                 }
 
                 if item_type == "Movie" {
-                    pending_metadata.push((
-                        item_id,
-                        title,
-                        year,
-                        col_type.clone(),
-                        "Movie".to_string(),
-                    ));
+                    if let Some(nfo) = parse_local_nfo(parent_dir, Some(stem)) {
+                        let g_json = serde_json::to_string(&nfo.genres).unwrap_or_else(|_| "[]".to_string());
+                        let s_json = serde_json::to_string(&nfo.studios).unwrap_or_else(|_| "[]".to_string());
+                        let _ = db.update_item_metadata(
+                            &item_id,
+                            nfo.overview.as_deref(),
+                            nfo.year,
+                            nfo.rating,
+                            None,
+                            None,
+                            Some(&g_json),
+                            Some(&s_json),
+                        );
+                    } else {
+                        pending_metadata.push((
+                            item_id,
+                            title,
+                            year,
+                            col_type.clone(),
+                            "Movie".to_string(),
+                        ));
+                    }
                 }
             }
 
@@ -275,6 +317,8 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
             .fetch_for_item(&item_id, &title, year, &col_type, &item_type)
             .await
         {
+            let g_json = serde_json::to_string(&meta.genres).unwrap_or_else(|_| "[]".to_string());
+            let s_json = serde_json::to_string(&meta.studios).unwrap_or_else(|_| "[]".to_string());
             let _ = db.update_item_metadata(
                 &item_id,
                 meta.overview.as_deref(),
@@ -282,6 +326,8 @@ async fn run_full_scan_inner(db: Database, cfg: AppConfig) -> Result<ScanSummary
                 meta.rating,
                 meta.primary_image_path.as_deref(),
                 meta.backdrop_image_path.as_deref(),
+                Some(&g_json),
+                Some(&s_json),
             );
             summary.metadata_updated += 1;
         } else {
@@ -387,6 +433,8 @@ fn probe_file(path: &Path) -> std::result::Result<ProbeResult, ProbeError> {
                 is_default,
                 width,
                 height,
+                is_external: false,
+                external_path: None,
             });
         }
     }
@@ -501,4 +549,66 @@ fn extract_title_and_year(raw: &str) -> (String, Option<i32>) {
         }
     }
     (raw.trim().to_string(), None)
+}
+
+/// Memindai file subtitle eksternal (.srt/.ass/.ssa/.vtt) yang memiliki awalan nama sama dengan berkas video.
+fn find_external_subtitles(video_path: &Path, start_index: i32) -> Vec<MediaStreamInfo> {
+    let mut out = Vec::new();
+    let Some(dir) = video_path.parent() else {
+        return out;
+    };
+    let Some(video_stem) = video_path.file_stem().and_then(|s| s.to_str()) else {
+        return out;
+    };
+    let stem_lower = video_stem.to_ascii_lowercase();
+
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut idx = start_index;
+    for entry in read_dir.filter_map(Result::ok) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let ext_lower = ext.to_ascii_lowercase();
+        if !SUBTITLE_EXTENSIONS.contains(&ext_lower.as_str()) {
+            continue;
+        }
+        let Some(sub_stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let sub_lower = sub_stem.to_ascii_lowercase();
+        if !sub_lower.starts_with(&stem_lower) {
+            continue;
+        }
+        let suffix = sub_stem[video_stem.len()..].trim_start_matches(['.', '_', '-', ' ']);
+        let lang = if suffix.is_empty() {
+            "und".to_string()
+        } else {
+            suffix.split(['.', '_', '-', ' ']).next().unwrap_or("und").to_string()
+        };
+        let display_title = format!(
+            "{} ({} External)",
+            lang.to_uppercase(),
+            ext_lower.to_uppercase()
+        );
+        out.push(MediaStreamInfo {
+            index: idx,
+            stream_type: "Subtitle".to_string(),
+            codec: ext_lower,
+            language: lang,
+            display_title,
+            is_default: false,
+            width: None,
+            height: None,
+            is_external: true,
+            external_path: Some(p.to_string_lossy().to_string()),
+        });
+        idx += 1;
+    }
+    out
 }

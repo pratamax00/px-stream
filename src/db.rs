@@ -40,6 +40,10 @@ pub struct MediaStreamInfo {
     pub is_default: bool,
     pub width: Option<i32>,
     pub height: Option<i32>,
+    #[serde(default)]
+    pub is_external: bool,
+    #[serde(default)]
+    pub external_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +74,9 @@ pub struct ItemRow {
     pub created_at: String,
     pub position_ms: i64,
     pub is_played: bool,
+    pub is_favorite: bool,
+    pub genres_json: String,
+    pub studios_json: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +184,7 @@ impl Database {
                 item_id TEXT NOT NULL,
                 position_ms INTEGER NOT NULL DEFAULT 0,
                 is_played INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
                 last_played_at TEXT NOT NULL,
                 PRIMARY KEY (user_id, item_id),
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
@@ -184,6 +192,11 @@ impl Database {
             );
             ",
         )?;
+
+        // Migrasi idempoten untuk DB dari v0.1/v0.2
+        let _ = conn.execute("ALTER TABLE user_progress ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN genres_json TEXT NOT NULL DEFAULT '[]'", []);
+        let _ = conn.execute("ALTER TABLE items ADD COLUMN studios_json TEXT NOT NULL DEFAULT '[]'", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -231,6 +244,24 @@ impl Database {
             username
         );
         Ok(())
+    }
+
+    pub fn find_user_by_id(&self, user_id: &str) -> Result<Option<UserRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, username, password_hash, is_admin FROM users WHERE id = ?1",
+            params![user_id],
+            |r| {
+                Ok(UserRow {
+                    id: r.get(0)?,
+                    username: r.get(1)?,
+                    password_hash: r.get(2)?,
+                    is_admin: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn find_user_by_name(&self, username: &str) -> Result<Option<UserRow>> {
@@ -510,6 +541,7 @@ impl Database {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_item_metadata(
         &self,
         item_id: &str,
@@ -518,6 +550,8 @@ impl Database {
         rating: Option<f64>,
         primary_img: Option<&str>,
         backdrop_img: Option<&str>,
+        genres_json: Option<&str>,
+        studios_json: Option<&str>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
@@ -528,10 +562,21 @@ impl Database {
                 community_rating = COALESCE(?3, community_rating),
                 primary_image_path = CASE WHEN ?4 IS NOT NULL AND ?4 != '' THEN ?4 ELSE primary_image_path END,
                 backdrop_image_path = CASE WHEN ?5 IS NOT NULL AND ?5 != '' THEN ?5 ELSE backdrop_image_path END,
+                genres_json = CASE WHEN ?6 IS NOT NULL AND ?6 != '[]' THEN ?6 ELSE genres_json END,
+                studios_json = CASE WHEN ?7 IS NOT NULL AND ?7 != '[]' THEN ?7 ELSE studios_json END,
                 metadata_fetched = 1,
-                updated_at = ?6
-             WHERE id = ?7",
-            params![overview, year, rating, primary_img, backdrop_img, now, item_id],
+                updated_at = ?8
+             WHERE id = ?9",
+            params![overview, year, rating, primary_img, backdrop_img, genres_json, studios_json, now, item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_primary_image_path(&self, item_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE items SET primary_image_path = ?1 WHERE id = ?2",
+            params![path, item_id],
         )?;
         Ok(())
     }
@@ -570,6 +615,9 @@ impl Database {
             created_at: r.get(23)?,
             position_ms: r.get(24)?,
             is_played: r.get::<_, i64>(25)? != 0,
+            is_favorite: r.get::<_, i64>(26)? != 0,
+            genres_json: r.get(27)?,
+            studios_json: r.get(28)?,
         })
     }
 
@@ -579,7 +627,8 @@ impl Database {
                i.season_number, i.episode_number, i.file_path, i.file_size, i.file_mtime,
                i.container, i.duration_ms, i.media_streams_json, i.primary_image_path,
                i.backdrop_image_path, i.metadata_fetched, i.created_at,
-               COALESCE(p.position_ms, 0), COALESCE(p.is_played, 0)
+               COALESCE(p.position_ms, 0), COALESCE(p.is_played, 0), COALESCE(p.is_favorite, 0),
+               i.genres_json, i.studios_json
         FROM items i
         LEFT JOIN user_progress p ON p.item_id = i.id AND p.user_id = ?1
     ";
@@ -738,6 +787,67 @@ impl Database {
             params![user_id, item_id, saved_pos, is_played as i64, now],
         )?;
         Ok(())
+    }
+
+    pub fn set_played(&self, user_id: &str, item_id: &str, played: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO user_progress (user_id, item_id, position_ms, is_played, last_played_at)
+             VALUES (?1, ?2, 0, ?3, ?4)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                is_played = excluded.is_played,
+                position_ms = CASE WHEN excluded.is_played = 1 THEN 0 ELSE user_progress.position_ms END,
+                last_played_at = excluded.last_played_at",
+            params![user_id, item_id, played as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, user_id: &str, item_id: &str, favorite: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO user_progress (user_id, item_id, position_ms, is_played, is_favorite, last_played_at)
+             VALUES (?1, ?2, 0, 0, ?3, ?4)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                is_favorite = excluded.is_favorite",
+            params![user_id, item_id, favorite as i64, now],
+        )?;
+        Ok(())
+    }
+
+    /// Mengembalikan daftar episode berikutnya (Next Up) untuk tiap Series yang pernah ditonton user.
+    pub fn get_next_up_items(&self, user_id: &str, limit: i64) -> Result<Vec<ItemRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT i.series_id, MAX(p.last_played_at) AS latest
+             FROM user_progress p
+             JOIN items i ON i.id = p.item_id
+             WHERE p.user_id = ?1 AND i.item_type = 'Episode' AND i.series_id IS NOT NULL
+             GROUP BY i.series_id
+             ORDER BY latest DESC
+             LIMIT ?2",
+        )?;
+        let series_ids: Vec<String> = stmt
+            .query_map(params![user_id, limit], |r| r.get(0))?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+
+        let mut out = Vec::new();
+        let sql = format!(
+            "{} WHERE i.series_id = ?2 AND i.item_type = 'Episode' AND COALESCE(p.is_played, 0) = 0
+             ORDER BY COALESCE(i.season_number, 0) ASC, COALESCE(i.episode_number, 0) ASC, i.sort_name ASC
+             LIMIT 1",
+            Self::ITEM_SELECT
+        );
+        for sid in series_ids {
+            if let Ok(Some(ep)) = conn.query_row(&sql, params![user_id, sid], Self::map_item_row).optional() {
+                out.push(ep);
+            }
+        }
+        Ok(out)
     }
 
     pub fn stats(&self) -> Result<ServerStats> {

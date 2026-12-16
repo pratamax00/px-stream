@@ -2,6 +2,15 @@
 
 Semua perubahan penting pada proyek ini dicatat dalam berkas ini.
 
+## [v0.3.0] — 2026-12-16
+
+- **Subtitle Eksternal (`.srt`/`.ass`/`.ssa`/`.vtt`):** Scanner otomatis mendeteksi berkas subtitle sidecar di folder yang sama dan menyajikannya lewat `/Videos/{id}/{sourceId}/Subtitles/{index}/Stream.{ext}`.
+- **Next Up, Mark Played/Unplayed, & Favorit:** Menambahkan `/Shows/NextUp`, `/Users/{uid}/PlayedItems/{id}`, dan `/Users/{uid}/FavoriteItems/{id}` beserta `IsFavorite` di `UserData`.
+- **Thumbnail Episode On-Demand (`ffmpeg`) & Resize Poster (`?maxWidth=`):** Episode tanpa gambar otomatis diekstrak 1 frame thumbnail (cached di disk), dan poster/backdrop di-resize sekali ke bucket standar agar scroll lewat Tailscale/seluler jauh lebih cepat.
+- **Quick Connect (Kode 6 Digit) & Sesi Aktif:** Mendukung alur Jellyfin Quick Connect (`/QuickConnect/*` + `/Users/AuthenticateWithQuickConnect`) serta monitor sesi pemutaran live di dashboard `/`.
+- **Reader `.nfo` Lokal + Genre & Studio:** Membaca `tvshow.nfo`/`movie.nfo`/`<stem>.nfo` jika tersedia dan menarik `Genres`/`Studios` dari AniList.
+- **Mini Web Catalog & Direct Stream di `/`:** Tab **Katalog & Putar** di dashboard `/` untuk cari anime/film, putar langsung di browser, atau 1-klik *Copy URL* ke `mpv`/VLC.
+
 ## [v0.2.0] — 2026-12-16
 
 - **Auto-Watch Folder Pustaka (`notify` + Debounce 5 dtk):** Perubahan file baru, rename, atau hapus di folder media otomatis memicu incremental scan tanpa perlu klik manual.

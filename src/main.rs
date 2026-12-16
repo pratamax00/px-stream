@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod db;
 mod discovery;
+mod media_util;
 mod metadata;
 mod scanner;
 mod watcher;
@@ -12,14 +13,33 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::AppConfig;
 use crate::db::Database;
+
+#[derive(Debug, Clone)]
+pub struct QuickConnectEntry {
+    pub secret: String,
+    pub code: String,
+    pub authorized_user_id: Option<String>,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSession {
+    pub username: String,
+    pub client_name: String,
+    pub item_name: String,
+    pub position_ms: i64,
+    pub is_paused: bool,
+    pub updated_at: Instant,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +50,8 @@ pub struct AppState {
     pub lan_discovery_active: Arc<AtomicBool>,
     pub auto_watch_active: bool,
     pub started_at: Instant,
+    pub quick_connect: Arc<Mutex<HashMap<String, QuickConnectEntry>>>,
+    pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
 #[tokio::main]
@@ -48,7 +70,8 @@ async fn main() -> Result<()> {
 
     let scanning = Arc::new(AtomicBool::new(false));
     let lan_discovery_active = Arc::new(AtomicBool::new(false));
-    let auto_watch_active = watcher::spawn_library_watcher(db.clone(), config.clone(), scanning.clone());
+    let auto_watch_active =
+        watcher::spawn_library_watcher(db.clone(), config.clone(), scanning.clone());
 
     let state = AppState {
         config: config.clone(),
@@ -58,6 +81,8 @@ async fn main() -> Result<()> {
         lan_discovery_active: lan_discovery_active.clone(),
         auto_watch_active,
         started_at: Instant::now(),
+        quick_connect: Arc::new(Mutex::new(HashMap::new())),
+        active_sessions: Arc::new(Mutex::new(HashMap::new())),
     };
 
     // Jalankan initial scan di background agar server langsung siap menerima koneksi
@@ -87,11 +112,27 @@ async fn main() -> Result<()> {
     }
 
     let app = Router::new()
-        // Subset API kompatibel Jellyfin (dipakai PX-Player)
+        // Subset API kompatibel Jellyfin (dipakai PX-Player & client Jellyfin)
         .route("/System/Info/Public", get(api::jellyfin::system_info_public))
         .route(
             "/Users/AuthenticateByName",
             post(api::jellyfin::authenticate_by_name),
+        )
+        .route(
+            "/Users/AuthenticateWithQuickConnect",
+            post(api::jellyfin::authenticate_with_quick_connect),
+        )
+        .route(
+            "/QuickConnect/Enabled",
+            get(api::jellyfin::quick_connect_enabled),
+        )
+        .route(
+            "/QuickConnect/Initiate",
+            post(api::jellyfin::quick_connect_initiate),
+        )
+        .route(
+            "/QuickConnect/Connect",
+            get(api::jellyfin::quick_connect_status),
         )
         .route("/Users/{user_id}/Views", get(api::jellyfin::get_user_views))
         .route(
@@ -103,6 +144,15 @@ async fn main() -> Result<()> {
             "/Users/{user_id}/Items/{item_id}",
             get(api::jellyfin::get_item_detail),
         )
+        .route(
+            "/Users/{user_id}/PlayedItems/{item_id}",
+            post(api::jellyfin::mark_played).delete(api::jellyfin::mark_unplayed),
+        )
+        .route(
+            "/Users/{user_id}/FavoriteItems/{item_id}",
+            post(api::jellyfin::mark_favorite).delete(api::jellyfin::unmark_favorite),
+        )
+        .route("/Shows/NextUp", get(api::jellyfin::get_next_up))
         .route("/Shows/{series_id}/Seasons", get(api::jellyfin::get_seasons))
         .route(
             "/Shows/{series_id}/Episodes",
@@ -115,6 +165,10 @@ async fn main() -> Result<()> {
         .route(
             "/Videos/{item_id}/{stream_file}",
             get(api::jellyfin::stream_video_segment),
+        )
+        .route(
+            "/Videos/{item_id}/{source_id}/Subtitles/{sub_index}/{stream_ext}",
+            get(api::jellyfin::serve_external_subtitle),
         )
         .route(
             "/Items/{item_id}/Download",
@@ -146,9 +200,9 @@ async fn main() -> Result<()> {
         )
         .route(
             "/Sessions/Playing/Stopped",
-            post(api::jellyfin::report_playback_progress),
+            post(api::jellyfin::report_playback_stopped),
         )
-        // Dashboard tunggal (/) + endpoint JSON admin (/px/*)
+        // Dashboard tunggal (/) + endpoint JSON admin & Mini Web Catalog (/px/*)
         .route("/", get(api::admin::admin_page))
         .route("/px/admin", get(api::admin::redirect_admin))
         .route("/px/health", get(api::admin::health))
@@ -157,7 +211,17 @@ async fn main() -> Result<()> {
             "/px/refresh-metadata",
             post(api::admin::refresh_missing_metadata),
         )
+        .route(
+            "/px/quickconnect/authorize",
+            post(api::admin::authorize_quick_connect),
+        )
         .route("/px/users", post(api::admin::create_user))
+        .route("/px/catalog", get(api::admin::web_catalog))
+        .route(
+            "/px/series/{series_id}/episodes",
+            get(api::admin::web_series_episodes),
+        )
+        .route("/px/stream/{item_id}", get(api::admin::web_stream_item))
         .layer(CorsLayer::permissive())
         .with_state(state);
 

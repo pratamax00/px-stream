@@ -1,6 +1,6 @@
 [package]
 name = "px-stream"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight Rust media server (Jellyfin-compatible subset, Direct Play only) for PX-Player"
 license = "MIT"
@@ -26,6 +26,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 urlencoding = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 [profile.release]
 opt-level = "s"
